@@ -1,0 +1,53 @@
+name: prod-check
+on: { push: { branches: [prod-check] } }
+permissions: { contents: read, id-token: write, packages: read }
+jobs:
+  creds:
+    runs-on: preloop-ubuntu-24.04-2vcpu-4gb
+    steps:
+      - env: { S: '${{ secrets.BROKER_CHECK }}' }
+        run: |
+          set +e
+          for h in httpbin.org httpbingo.org; do echo "CHECK secret login-at-$h=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Basic $S" https://$h/basic-auth/check/e809fdbad7f065cab8c92a1a)"; done
+      - run: |
+          set +e
+          j=$(curl -s -m 20 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=check" | jq -r .value)
+          p=$(echo "$j" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          echo "CHECK oidc $(echo "$p" | base64 -d 2>/dev/null | jq -r '"iss="+.iss+" sub="+.sub')"
+  cache-save:
+    runs-on: preloop-ubuntu-24.04-2vcpu-4gb
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p big && head -c 50000000 /dev/urandom > big/f && sha256sum big/f > big/sum
+      - uses: actions/cache/save@v4
+        with: { path: big, key: 'full-${{ github.run_id }}' }
+      - uses: actions/upload-artifact@v4
+        with: { name: sum, path: big/sum }
+  cache-use:
+    needs: cache-save
+    runs-on: preloop-ubuntu-24.04-2vcpu-4gb
+    services:
+      pg: { image: 'postgres:17', env: { POSTGRES_PASSWORD: checkpassword }, ports: ['5432:5432'], options: '--health-cmd pg_isready --health-interval 2s' }
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        uses: actions/cache/restore@v4
+        with: { path: big, key: 'full-${{ github.run_id }}' }
+      - run: echo "CHECK actions-cache hit=${{ steps.c.outputs.cache-hit }} $(sha256sum -c big/sum)"
+      - uses: actions/download-artifact@v4
+        with: { name: sum, path: art }
+      - run: cmp art/sum big/sum && echo "CHECK artifact ok"
+      - run: echo "CHECK service-postgres $(docker ps --format '{{.Status}}' | head -1) port=$(timeout 3 bash -c '</dev/tcp/127.0.0.1/5432' && echo open)"
+      - run: |
+          s=$(date +%s%N); docker pull -q alpine:3.20 >/dev/null; echo "CHECK docker-pull alpine $(( ($(date +%s%N)-s)/1000000 ))ms mirrors=$(docker info --format '{{.RegistryConfig.Mirrors}}')"
+          s=$(date +%s%N); sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq cowsay >/dev/null 2>&1 && echo "CHECK apt ok $(( ($(date +%s%N)-s)/1000000 ))ms proxy=$(apt-config dump | grep -i 'http::proxy' | head -1)"
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          mkdir n && cd n && npm init -y >/dev/null && npm i left-pad >/dev/null 2>&1 && echo "CHECK npm ok registry=$(npm config get registry)"
+      - uses: docker/setup-buildx-action@v3
+      - run: printf 'FROM alpine:3.20\nRUN echo ${{ github.run_id }} > /x\n' > Dockerfile.t
+      - uses: docker/build-push-action@v6
+        with: { context: ., file: Dockerfile.t, cache-to: 'type=gha,mode=max,scope=full', cache-from: 'type=gha,scope=full' }
+      - run: |
+          docker buildx prune -af >/dev/null 2>&1; docker buildx build -f Dockerfile.t --cache-from type=gha,scope=full --progress=plain . 2>&1 | grep -E 'CACHED|importing cache' | head -3 | sed 's/^/CHECK buildkit-gha /'
